@@ -4,6 +4,8 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Threading.Tasks;
+using BGLib.Polyglot;
+using SiraLocalizer.HarmonyPatches;
 using SiraLocalizer.Utilities;
 using SiraUtil.Logging;
 using TMPro;
@@ -17,28 +19,42 @@ namespace SiraLocalizer.UI
 {
     internal class FontLoader : IInitializable, IDisposable
     {
+        // The faces of SourceHanSans-Medium.ttc cover the same characters, but each draws the Han characters shared between
+        // languages (e.g. 关) the way its region does. Face 0 is the Japanese one.
+        private const string kCjkFontName = "SourceHanSans-Medium SDF";
+        private static readonly Dictionary<Language, int> kCjkFaceIndices = new()
+        {
+            { Language.Korean, 1 },
+            { Language.Simplified_Chinese, 2 },
+            { Language.Traditional_Chinese, 3 },
+        };
+
         private static readonly string[] kFontNamesToRemove = ["NotoSansJP-Medium SDF", "NotoSansKR-Medium SDF", "SourceHanSansCN-Bold-SDF-Common-1(2k)", "SourceHanSansCN-Bold-SDF-Common-2(2k)", "SourceHanSansCN-Bold-SDF-Uncommon(2k)"];
         private static readonly FontReplacementStrategy[] kFontReplacementStrategies =
         [
             new FontReplacementStrategy(
                 ["Teko-Medium SDF"],
-                ["Teko-Medium SDF Latin-1 Supplement", "Oswald-Medium SDF Cyrillic", "NotoSansHebrew-Medium SDF", "SourceHanSans-Medium SDF"]),
+                ["Teko-Medium SDF Latin-1 Supplement", "Oswald-Medium SDF Cyrillic", "NotoSansHebrew-Medium SDF", kCjkFontName]),
             new FontReplacementStrategy(
                 ["Teko-Bold SDF"],
-                ["Teko-Bold SDF Latin-1 Supplement", "Oswald-Bold SDF Cyrillic", "NotoSansHebrew-Bold SDF", "SourceHanSans-Medium SDF"]),
+                ["Teko-Bold SDF Latin-1 Supplement", "Oswald-Bold SDF Cyrillic", "NotoSansHebrew-Bold SDF", kCjkFontName]),
         ];
 
         private readonly SiraLog _logger;
+        private readonly SettingsManager _settingsManager;
 
         private readonly List<TMP_FontAsset> _fallbackFontAssets = [];
         private readonly List<TMP_FontAsset> _createdFontAssets = [];
         private readonly List<TMP_FontAsset> _processedFontAssets = [];
 
+        private Font _cjkSourceFont;
+
         internal static TMP_FontAsset tekoBoldFontAsset { get; private set; }
 
-        public FontLoader(SiraLog logger)
+        public FontLoader(SiraLog logger, SettingsManager settingsManager)
         {
             _logger = logger;
+            _settingsManager = settingsManager;
         }
 
         public async void Initialize()
@@ -58,6 +74,12 @@ namespace SiraLocalizer.UI
         public void Dispose()
         {
             SceneManager.sceneLoaded -= OnSceneLoaded;
+
+            if (_cjkSourceFont != null)
+            {
+                FontEngine_LoadFontFace.kFaceIndices.Remove(_cjkSourceFont);
+                _cjkSourceFont = null;
+            }
 
             foreach (TMP_FontAsset fontAsset in _processedFontAssets)
             {
@@ -133,7 +155,29 @@ namespace SiraLocalizer.UI
 
             _logger.Info($"Font '{name}' loaded successfully");
 
+            if (name == kCjkFontName)
+            {
+                SetCjkFaceIndex(fontAsset);
+            }
+
             _fallbackFontAssets.Add(fontAsset);
+        }
+
+        private void SetCjkFaceIndex(TMP_FontAsset fontAsset)
+        {
+            // Read from the settings directly instead of LocalizationModel.SelectedLanguage to avoid a race with updating SupportedLanguages
+            var language = _settingsManager.settings.misc.language.ToLanguage();
+
+            if (!kCjkFaceIndices.TryGetValue(language, out int faceIndex) || fontAsset.sourceFontFile == null)
+            {
+                return;
+            }
+
+            _logger.Info($"Using face {faceIndex} of '{fontAsset.sourceFontFile.name}' for {language}");
+
+            // must be set before any characters are added to the font asset or its copies, which share the source font
+            _cjkSourceFont = fontAsset.sourceFontFile;
+            FontEngine_LoadFontFace.kFaceIndices[_cjkSourceFont] = faceIndex;
         }
 
         private void ApplyFallbackFonts()
